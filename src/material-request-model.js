@@ -6,8 +6,10 @@
 import mongoose from 'mongoose';
 import crypto from 'crypto';
 
-// Approval workflow: Pending Approval → Approved → PO Created, or → Rejected.
-export const MATERIAL_REQUEST_STATUSES = ['Pending Approval', 'Approved', 'PO Created', 'Rejected'];
+// Full workflow: a team member's request waits for the Execution Head (Pending Head Approval);
+// the Head approves (→ forwarded to Procurement as Pending Approval) or rejects. The Purchase
+// Manager then Approves → PO Created, or Rejects. A Head's own request is auto-forwarded.
+export const MATERIAL_REQUEST_STATUSES = ['Pending Head Approval', 'Pending Approval', 'Approved', 'PO Created', 'Rejected'];
 const newId = () => crypto.randomUUID();
 const toJSON = { virtuals: false, versionKey: false, transform(doc, ret) { ret.id = ret._id; delete ret._id; return ret; } };
 
@@ -38,7 +40,11 @@ export function materialModels() {
     assigneeId: { type: String, default: '' },
     deliveryStage: { type: String, default: '' },        // Ordered | Processing | Dispatched | In Transit | Reached Site
     // Procurement workflow
-    status: { type: String, enum: MATERIAL_REQUEST_STATUSES, default: 'Pending Approval', index: true },
+    status: { type: String, enum: MATERIAL_REQUEST_STATUSES, default: 'Pending Head Approval', index: true },
+    // Head-approval gate: a request is only visible to Procurement once the Execution Head forwards it.
+    forwardedToProcurement: { type: Boolean, default: false },
+    headDecidedBy: { id: String, name: String, role: String, portal: String },   // Execution Head who approved/rejected
+    headDecidedAt: Date,
     rejectReason: { type: String, default: '' },
     poRef: { type: String, default: '' },                // PO number once a PO is created
     createdBy: { id: String, name: String, role: String, portal: String },   // Execution requester

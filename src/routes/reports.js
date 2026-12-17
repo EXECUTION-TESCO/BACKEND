@@ -91,7 +91,9 @@ r.post('/', upload.array('photos', 20), ah(async (req, res) => {
   const p = await Project.findById(b.projectId);
   if (!p) return res.status(400).json({ error: 'Select a site / project' });
   if (req.user.role !== 'head' && p.engineerId !== req.user._id) return res.status(403).json({ error: 'This site is not assigned to you' });
-  const hasTodayActs = (() => { try { const a = JSON.parse(b.todayActivities || '[]'); return Array.isArray(a) && a.length > 0; } catch { return false; } })();
+  // Activities may arrive as a JSON string (multipart from the web) OR a real array (JSON from mobile).
+  const asArray = (v) => { if (Array.isArray(v)) return v; try { const a = JSON.parse(v || '[]'); return Array.isArray(a) ? a : []; } catch { return []; } };
+  const hasTodayActs = asArray(b.todayActivities).length > 0;
   if (!clean(b.todayProgress) && !clean(b.workCompleted) && !hasTodayActs) return res.status(400).json({ error: "Select today's work activity or fill in today's progress" });
 
   const date = todayStr();
@@ -105,7 +107,7 @@ r.post('/', upload.array('photos', 20), ah(async (req, res) => {
   const projectStatus = PROJECT_STATUSES.includes(b.projectStatus) ? b.projectStatus : p.status;
   const materialRequired = clean(b.materialRequired);
   // Work activities arrive as a JSON array (multipart). Keep only values from the fixed list.
-  const parseActs = (v) => { try { const a = JSON.parse(v || '[]'); return Array.isArray(a) ? a.filter((x) => WORK_ACTIVITIES.includes(x)) : []; } catch { return []; } };
+  const parseActs = (v) => asArray(v).filter((x) => WORK_ACTIVITIES.includes(x));
   const todayActivities = parseActs(b.todayActivities);
   const tomorrowActivities = parseActs(b.tomorrowActivities);
   const rep = await Report.create({
@@ -130,6 +132,21 @@ r.post('/', upload.array('photos', 20), ah(async (req, res) => {
   // Mirror the update onto the Sales handover (progress visible to Sales + exportable).
   await mirrorUpdateToHandover(p, rep, { id: req.user._id, name: req.user.name, role: req.user.role, portal: 'execution' });
   res.status(201).json(rep);
+}));
+
+// Append site photo(s) to an existing report. The mobile app creates the report as JSON first,
+// then uploads each photo here via expo-file-system (far more reliable than fetch+FormData on
+// Android). Scoped with `visible`, so the owner (or Head) may add photos to their report.
+r.post('/:id/photos', upload.array('photos', 20), ah(async (req, res) => {
+  const rep = await Report.findOne({ _id: req.params.id, ...visible(req.user) });
+  if (!rep) return res.status(404).json({ error: 'Report not found' });
+  const added = [];
+  for (const f of req.files || []) {
+    const fileId = await storePhoto(f, rep.reportDate || todayStr(), { reportId: rep._id, projectId: rep.projectId, engineerId: req.user._id });
+    added.push({ id: newId(), fileId: String(fileId), originalName: f.originalname, size: f.size, contentType: f.mimetype, uploadedAt: new Date() });
+  }
+  if (added.length) { rep.photos.push(...added); await rep.save(); }
+  res.json({ ok: true, added: added.length, report: rep });
 }));
 
 // Material tracking (Required -> Ordered -> Delivered) with history. Report text is never changed.

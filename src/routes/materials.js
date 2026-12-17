@@ -7,6 +7,7 @@ import { Project } from '../db.js';
 import { requireAuth } from '../auth.js';
 import { clean, ah } from '../utils.js';
 import { config, MATERIAL_CATEGORIES } from '../config.js';
+import { notify, notifyHeads } from '../notify.js';
 import { materialModels, nextMaterialRef } from '../material-request-model.js';
 
 const r = Router();
@@ -62,19 +63,100 @@ r.post('/', ah(async (req, res) => {
   if (!material) return res.status(400).json({ error: 'Enter the material / item name' });
 
   const category = MATERIAL_CATEGORIES.includes(b.category) ? b.category : '';
+  // A team member's request waits for the Execution Head; a Head's own request is auto-forwarded.
+  const headRaised = isHead(req.user);
+  const status = headRaised ? 'Pending Approval' : 'Pending Head Approval';
   const doc = await M.MaterialRequest.create({
     ref: await nextMaterialRef(M, config.tz),
     projectId: p._id, projectName: p.name, handoverRef: p.handoverRef || null,
     material, spec: clean(b.spec) || '', qty: Number(b.qty) || 0, unit: clean(b.unit) || '',
     neededBy: clean(b.neededBy) || '', notes: clean(b.notes) || '', category, boq: [],
     assigneeId: p.engineerId || req.user._id, deliveryStage: '',
-    status: 'Pending Approval',
+    status,
+    forwardedToProcurement: headRaised,
     createdBy: actorOf(req.user),
-    statusLog: [{ to: 'Pending Approval', by: req.user.name, portal: 'execution', at: new Date(), note: 'Request raised' }],
-    procurementSeen: false,  // new / pending for Procurement
+    headDecidedBy: headRaised ? actorOf(req.user) : undefined,
+    headDecidedAt: headRaised ? new Date() : undefined,
+    statusLog: [{ to: status, by: req.user.name, portal: 'execution', at: new Date(), note: headRaised ? 'Raised by Head — forwarded to Procurement' : 'Request raised — pending Head approval' }],
+    procurementSeen: headRaised ? false : true,   // only forwarded requests reach Procurement's bell
     requesterSeen: true,
   });
+  // Notify the Execution Head(s) that a team member's request needs approval.
+  if (!headRaised) {
+    await notifyHeads({ type: 'material', title: 'Material request — approval needed', message: `${req.user.name}: ${material}${doc.qty ? ` · ${doc.qty} ${doc.unit || ''}`.trimEnd() : ''} (${p.name})`, link: `/projects/${p._id}` }, req.user._id);
+  }
   res.status(201).json({ request: doc.toJSON() });
+}));
+
+// ---- Head approves a team member's request (optionally editing it) and forwards it to Procurement ----
+r.patch('/:id/approve', ah(async (req, res) => {
+  if (!isHead(req.user)) return res.status(403).json({ error: 'Only the Execution Head can approve material requests' });
+  const doc = await M.MaterialRequest.findById(req.params.id);
+  if (!doc) return res.status(404).json({ error: 'Request not found' });
+  if (doc.status !== 'Pending Head Approval') return res.status(400).json({ error: `This request is already "${doc.status}"` });
+  const b = req.body || {};
+  const edits = [];
+  const setIf = (key, val, label) => { if (val !== undefined && String(val) !== String(doc[key] ?? '')) { edits.push(label); doc[key] = val; } };
+  if (b.material !== undefined && clean(b.material)) setIf('material', clean(b.material), 'material');
+  if (b.spec !== undefined) setIf('spec', clean(b.spec), 'specification');
+  if (b.qty !== undefined) setIf('qty', Number(b.qty) || 0, 'quantity');
+  if (b.unit !== undefined) setIf('unit', clean(b.unit), 'unit');
+  if (b.neededBy !== undefined) setIf('neededBy', clean(b.neededBy), 'needed-by');
+  if (b.notes !== undefined) setIf('notes', clean(b.notes), 'notes');
+  if (b.category !== undefined && MATERIAL_CATEGORIES.includes(b.category)) setIf('category', b.category, 'category');
+  doc.status = 'Pending Approval';
+  doc.forwardedToProcurement = true;
+  doc.headDecidedBy = actorOf(req.user);
+  doc.headDecidedAt = new Date();
+  doc.procurementSeen = false;   // Procurement is notified now (issue 4)
+  doc.statusLog.push({ to: 'Pending Approval', by: req.user.name, portal: 'execution', at: new Date(), note: `Approved by Head — forwarded to Procurement${edits.length ? ` (edited: ${edits.join(', ')})` : ''}` });
+  await doc.save();
+  if (doc.createdBy && doc.createdBy.id && doc.createdBy.id !== req.user._id) {
+    await notify(doc.createdBy.id, { type: 'material', title: 'Material request approved', message: `${doc.material} — approved by ${req.user.name} and forwarded to Procurement.`, link: `/projects/${doc.projectId}` });
+  }
+  res.json({ request: doc.toJSON() });
+}));
+
+// ---- Head rejects a team member's request (reason required) ----
+r.patch('/:id/reject', ah(async (req, res) => {
+  if (!isHead(req.user)) return res.status(403).json({ error: 'Only the Execution Head can reject material requests' });
+  const reason = clean((req.body || {}).reason) || clean((req.body || {}).rejectReason);
+  if (!reason) return res.status(400).json({ error: 'A reason is required to reject' });
+  const doc = await M.MaterialRequest.findById(req.params.id);
+  if (!doc) return res.status(404).json({ error: 'Request not found' });
+  if (doc.status !== 'Pending Head Approval') return res.status(400).json({ error: `This request is already "${doc.status}"` });
+  doc.status = 'Rejected';
+  doc.rejectReason = reason;
+  doc.forwardedToProcurement = false;
+  doc.headDecidedBy = actorOf(req.user);
+  doc.headDecidedAt = new Date();
+  doc.statusLog.push({ to: 'Rejected', by: req.user.name, portal: 'execution', at: new Date(), note: `Rejected by Head: ${reason}` });
+  await doc.save();
+  if (doc.createdBy && doc.createdBy.id && doc.createdBy.id !== req.user._id) {
+    await notify(doc.createdBy.id, { type: 'material', title: 'Material request rejected', message: `${doc.material} — rejected by ${req.user.name}. Reason: ${reason}`, link: `/projects/${doc.projectId}` });
+  }
+  res.json({ request: doc.toJSON() });
+}));
+
+// ---- Head edits a request awaiting approval (without deciding yet) ----
+r.patch('/:id', ah(async (req, res) => {
+  if (!isHead(req.user)) return res.status(403).json({ error: 'Only the Execution Head can edit a request' });
+  const doc = await M.MaterialRequest.findById(req.params.id);
+  if (!doc) return res.status(404).json({ error: 'Request not found' });
+  if (doc.status !== 'Pending Head Approval') return res.status(400).json({ error: 'Only a request awaiting your approval can be edited' });
+  const b = req.body || {};
+  const edits = [];
+  const setIf = (key, val, label) => { if (val !== undefined && String(val) !== String(doc[key] ?? '')) { edits.push(label); doc[key] = val; } };
+  if (b.material !== undefined && clean(b.material)) setIf('material', clean(b.material), 'material');
+  if (b.spec !== undefined) setIf('spec', clean(b.spec), 'specification');
+  if (b.qty !== undefined) setIf('qty', Number(b.qty) || 0, 'quantity');
+  if (b.unit !== undefined) setIf('unit', clean(b.unit), 'unit');
+  if (b.neededBy !== undefined) setIf('neededBy', clean(b.neededBy), 'needed-by');
+  if (b.notes !== undefined) setIf('notes', clean(b.notes), 'notes');
+  if (b.category !== undefined && MATERIAL_CATEGORIES.includes(b.category)) setIf('category', b.category, 'category');
+  if (edits.length) doc.statusLog.push({ to: doc.status, by: req.user.name, portal: 'execution', at: new Date(), note: `Edited by Head: ${edits.join(', ')}` });
+  await doc.save();
+  res.json({ request: doc.toJSON() });
 }));
 
 // ---- Requester marks their status updates as seen (clears the Execution bell) ----
@@ -122,7 +204,7 @@ r.delete('/:id', ah(async (req, res) => {
   const doc = await M.MaterialRequest.findById(req.params.id);
   if (!doc) return res.status(404).json({ error: 'Request not found' });
   if (!isHead(req.user) && (doc.createdBy && doc.createdBy.id) !== req.user._id) return res.status(403).json({ error: 'Not allowed' });
-  if (doc.status !== 'Pending Approval') return res.status(400).json({ error: `A "${doc.status}" requirement can no longer be withdrawn` });
+  if (!['Pending Head Approval', 'Pending Approval'].includes(doc.status)) return res.status(400).json({ error: `A "${doc.status}" requirement can no longer be withdrawn` });
   await doc.deleteOne();
   res.json({ ok: true });
 }));
